@@ -1,0 +1,16 @@
+[project]
+name = "glm53-flash-metal"
+version = "0.1.0"
+description = "Bare-metal C++20 / Metal 4.1 inference engine for GLM-5.3-Flash-MLX-oQ4-MTP on Apple M5 Ultra"
+requires-python = ">=3.11"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "transformers>=4.50.0",
+    "tokenizers>=0.21.0",
+    "numpy>=2.0.0",
+    "pillow>=11.0.0",
+    "jinja2>=3.1.0",
+]

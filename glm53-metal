@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "$DIR/.env" ]]; then
+  set -a; source "$DIR/.env"; set +a
+fi
+MODEL_DEFAULT="$HOME/models/TensorFold/GLM-5.3-Flash-MLX-oQ4-MTP"
+MODEL="${GLM53_MODEL:-${MODEL_DIR:-$MODEL_DEFAULT}}"
+if [[ ! -d "$DIR/.venv" ]]; then
+  uv sync --project "$DIR"
+fi
+if [[ "${GLM53_USE_PYTHON_SERVER:-0}" == "1" ]]; then
+  exec "$DIR/.venv/bin/python" "$DIR/server.py" --model "$MODEL" "$@"
+fi
+if [[ ! -f "$DIR/build/glm53-flash-http" ]]; then
+  (cd "$DIR" && make -j4)
+fi
+exec "$DIR/build/glm53-flash-http" --model "$MODEL" --repo-dir "$DIR" "$@"

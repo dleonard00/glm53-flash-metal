@@ -1,0 +1,35 @@
+# Build artifacts
+build/
+*.metallib
+*.dylib
+*.air
+*.o
+*.a
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Runtime logs, PIDs, caches & local overrides
+logs/
+cache/
+*.pid
+*.log
+.env
+.env.*
+
+# Model weights & large binary assets
+*.safetensors
+*.bin
+*.gguf
+*.npz
+*.pt
+*.pth
+*.onnx
+
+# macOS / editors
+.DS_Store
+.vscode/
+.idea/
