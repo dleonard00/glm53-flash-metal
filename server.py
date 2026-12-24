@@ -139,7 +139,7 @@ def preprocess_glm53_image(img: Image.Image, max_image_tokens: int = 8000) -> Tu
     return bf16, grid_h, grid_w
 
 
-# ---- ctypes Binding to libglm53_metal.dylib ----
+# ---- ctypes Binding to libglm53_flash_metal.dylib ----
 class Glm53Native:
     def __init__(self, dylib_path: str):
         lib = ctypes.CDLL(dylib_path)
@@ -881,8 +881,8 @@ def main():
 
     MODEL_NAME = args.model_name
     root = Path(__file__).resolve().parent
-    dylib = str(root / "build" / "libglm53_metal.dylib")
-    metallib = str(root / "build" / "glm53.metallib")
+    dylib = str(root / "build" / "libglm53_flash_metal.dylib")
+    metallib = str(root / "build" / "glm53_flash.metallib")
 
     t0 = time.perf_counter()
     model_path = Path(args.model)

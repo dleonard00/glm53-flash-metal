@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
     const char* home_env = std::getenv("HOME");
     std::string default_model = std::string(home_env ? home_env : ".") + "/models/TensorFold/GLM-5.3-Flash-MLX-oQ4-MTP";
     std::string model_dir = (argc > 1) ? argv[1] : (std::getenv("MODEL_DIR") ? std::getenv("MODEL_DIR") : default_model);
-    const char* metallib  = (argc > 2) ? argv[2] : "build/glm53.metallib";
+    const char* metallib  = (argc > 2) ? argv[2] : "build/glm53_flash.metallib";
     const char* ids_path  = (argc > 3) ? argv[3] : "/tmp/glm53_prompt_ids.bin";
     int n_gen             = (argc > 4) ? std::atoi(argv[4]) : 128;
 

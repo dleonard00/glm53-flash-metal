@@ -48,7 +48,7 @@ case "$cmd" in
     ;;
   start|restart)
     stop_server
-    if [[ ! -f "$DIR/build/glm53-flash-http" || ! -f "$DIR/build/libglm53_metal.dylib" ]]; then
+    if [[ ! -f "$DIR/build/glm53-flash-http" || ! -f "$DIR/build/libglm53_flash_metal.dylib" ]]; then
       (cd "$DIR" && make -j4)
     fi
     if [[ ! -d "$DIR/.venv" ]]; then

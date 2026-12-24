@@ -2051,7 +2051,7 @@ int main(int argc, char** argv) {
         else if (a == "--repo-dir") repo_dir = next();
     }
 
-    if (metallib.empty()) metallib = repo_dir + "/build/glm53.metallib";
+    if (metallib.empty()) metallib = repo_dir + "/build/glm53_flash.metallib";
 
     auto t0 = std::chrono::steady_clock::now();
 
