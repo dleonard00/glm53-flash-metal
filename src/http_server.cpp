@@ -103,6 +103,18 @@ static std::string gen_hex_id(const char* prefix, size_t nhex) {
 // ============================================================================
 // Prompt-Only GLM-5.3-Flash Tokenizer + ViT Preprocessor Sidecar
 // ============================================================================
+struct VisImageSpec {
+    std::string file;
+    uint32_t gh = 0;
+    uint32_t gw = 0;
+};
+
+struct VisImageData {
+    std::vector<uint16_t> patches;
+    uint32_t gh = 0;
+    uint32_t gw = 0;
+};
+
 struct ParsedPrompt {
     bool ok = false;
     std::string error;
@@ -119,6 +131,7 @@ struct ParsedPrompt {
     std::string vis_file;
     uint32_t vis_gh = 0;
     uint32_t vis_gw = 0;
+    std::vector<VisImageSpec> vis_images;
 };
 
 class TokenizerClient {
@@ -259,6 +272,38 @@ public:
         }
         if ((p = find_val("vis_gh")) != std::string::npos) res.vis_gh = (uint32_t)std::strtoul(resp.c_str() + p, nullptr, 10);
         if ((p = find_val("vis_gw")) != std::string::npos) res.vis_gw = (uint32_t)std::strtoul(resp.c_str() + p, nullptr, 10);
+        if ((p = find_val("vis_images")) != std::string::npos && resp[p] == '[') {
+            ++p;
+            while (p < resp.size()) {
+                BpeDetokenizer::skip_ws(resp, p);
+                if (p >= resp.size() || resp[p] == ']') break;
+                if (resp[p] == ',') { ++p; continue; }
+                if (resp[p] != '{') break;
+                size_t obj_end = resp.find('}', p);
+                if (obj_end == std::string::npos) break;
+                std::string obj = resp.substr(p, obj_end - p + 1);
+                VisImageSpec spec;
+                auto find_obj_val = [&](const char* k) -> size_t {
+                    std::string pat = std::string("\"") + k + "\"";
+                    size_t q = obj.find(pat);
+                    if (q == std::string::npos) return std::string::npos;
+                    q = obj.find(':', q + pat.size());
+                    if (q == std::string::npos) return std::string::npos;
+                    ++q;
+                    BpeDetokenizer::skip_ws(obj, q);
+                    return q;
+                };
+                size_t q = find_obj_val("file");
+                if (q != std::string::npos && obj[q] == '"') BpeDetokenizer::parse_json_string(obj, q, spec.file);
+                if ((q = find_obj_val("gh")) != std::string::npos) spec.gh = (uint32_t)std::strtoul(obj.c_str() + q, nullptr, 10);
+                if ((q = find_obj_val("gw")) != std::string::npos) spec.gw = (uint32_t)std::strtoul(obj.c_str() + q, nullptr, 10);
+                if (!spec.file.empty() && spec.gh > 0u && spec.gw > 0u) res.vis_images.push_back(std::move(spec));
+                p = obj_end + 1;
+            }
+        }
+        if (res.vis_images.empty() && !res.vis_file.empty() && res.vis_gh > 0u && res.vis_gw > 0u) {
+            res.vis_images.push_back({res.vis_file, res.vis_gh, res.vis_gw});
+        }
         if ((p = find_val("seed")) != std::string::npos && resp.compare(p, 4, "null") != 0) {
             res.seed = (uint64_t)std::strtoull(resp.c_str() + p, nullptr, 10);
         } else {
@@ -343,9 +388,7 @@ struct StreamEvent {
 
 struct GenRequest {
     std::vector<int32_t> prompt_ids;
-    std::vector<uint16_t> vis_patches;
-    uint32_t vis_gh = 0;
-    uint32_t vis_gw = 0;
+    std::vector<VisImageData> vis_images;
     int max_tokens = 1024;
     float temperature = 0.0f;
     float top_p = 1.0f;
@@ -507,6 +550,7 @@ public:
 
     void release_slot_id(uint32_t sid) {
         active.erase(sid);
+        eng->release_slot_kv_if_oversized(sid);
         free_slots.push_back(sid);
     }
 
@@ -585,14 +629,21 @@ public:
             uint32_t bat_toks = 0u;
             for (auto& req : to_admit) {
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
-                if (plen == 0 || plen >= eng->max_ctx()) {
+                size_t exp_plen = plen;
+                if (!req->vis_images.empty()) {
+                    for (const auto& im : req->vis_images) {
+                        uint32_t nm = (im.gh * im.gw) >> 2;
+                        if (nm > 0u) exp_plen += (size_t)(nm - 1u);
+                    }
+                }
+                if (plen == 0 || exp_plen >= eng->max_ctx()) {
                     StreamEvent done;
                     done.type = StreamEvent::DONE;
-                    done.prompt_tokens = plen;
+                    done.prompt_tokens = (uint32_t)exp_plen;
                     req->push_event(done);
                     continue;
                 }
-                if (req->vis_patches.empty() && plen < 256u && bat_toks + plen <= 4096u && bat_reqs.size() < max_slots) {
+                if (req->vis_images.empty() && plen < 256u && bat_toks + plen <= 4096u && bat_reqs.size() < max_slots) {
                     bat_reqs.push_back(std::move(req));
                     bat_toks += plen;
                 } else {
@@ -655,8 +706,13 @@ public:
             }
 
             for (auto& req : single_reqs) {
-                uint32_t need = (uint32_t)req->prompt_ids.size() + 256u;
-                int ps = pick_free_slot(std::min(need, eng->max_ctx()));
+                size_t exp_plen = req->prompt_ids.size();
+                for (const auto& im : req->vis_images) {
+                    uint32_t nm = (im.gh * im.gw) >> 2;
+                    if (nm > 0u) exp_plen += (size_t)(nm - 1u);
+                }
+                uint32_t need = (uint32_t)std::min<size_t>(exp_plen + 256u, eng->max_ctx());
+                int ps = pick_free_slot(need);
                 if (ps < 0) {
                     std::lock_guard<std::mutex> lk(pend_mu);
                     pending.push_front(req);
@@ -665,16 +721,23 @@ public:
                 uint32_t sid = (uint32_t)ps;
                 std::vector<int32_t> prompt_ids = req->prompt_ids;
                 bool has_vis = false;
-                if (!req->vis_patches.empty() && req->vis_gh > 0 && req->vis_gw > 0 && eng->has_vision()) {
-                    uint32_t n_merged = eng->encode_vision_image(req->vis_patches.data(), req->vis_gh, req->vis_gw);
-                    if (n_merged > 0u) {
+                if (!req->vis_images.empty() && eng->has_vision()) {
+                    std::vector<Glm53Engine::VisionImageInput> vinputs;
+                    vinputs.reserve(req->vis_images.size());
+                    for (const auto& im : req->vis_images) {
+                        vinputs.push_back({im.patches.data(), im.gh, im.gw});
+                    }
+                    std::vector<uint32_t> merged_counts;
+                    uint32_t total_merged = eng->encode_vision_images(vinputs, merged_counts);
+                    if (total_merged > 0u && !merged_counts.empty()) {
                         std::vector<int32_t> expanded;
-                        expanded.reserve(prompt_ids.size() + n_merged);
-                        bool replaced = false;
+                        expanded.reserve(prompt_ids.size() + total_merged);
+                        size_t img_k = 0;
                         for (int32_t tid : prompt_ids) {
-                            if (tid == TOK_IMAGE_ID && !replaced) {
-                                expanded.insert(expanded.end(), n_merged, TOK_IMAGE_ID);
-                                replaced = true;
+                            if (tid == TOK_IMAGE_ID && img_k < merged_counts.size()) {
+                                uint32_t nm = merged_counts[img_k++];
+                                if (nm > 0u) expanded.insert(expanded.end(), nm, TOK_IMAGE_ID);
+                                else expanded.push_back(tid);
                             } else {
                                 expanded.push_back(tid);
                             }
@@ -682,6 +745,18 @@ public:
                         prompt_ids = std::move(expanded);
                         has_vis = true;
                     }
+                }
+                req->vis_images.clear();
+
+                if (prompt_ids.empty() || prompt_ids.size() >= eng->max_ctx()) {
+                    if (has_vis) eng->release_vis_multi_if_large();
+                    StreamEvent done;
+                    done.type = StreamEvent::DONE;
+                    done.prompt_tokens = (uint32_t)prompt_ids.size();
+                    req->push_event(done);
+                    eng->release_slot_kv_if_oversized(sid);
+                    free_slots.push_back(sid);
+                    continue;
                 }
 
                 SampleParams sp;
@@ -691,6 +766,7 @@ public:
                 sp.seed = req->seed;
 
                 auto pr = eng->prefill_slot(sid, prompt_ids, sp, eng->has_mtp(), true, has_vis);
+                if (has_vis) eng->release_vis_multi_if_large();
                 WorkerSlot ws;
                 ws.slot = sid;
                 ws.anchor = pr.first_token;
@@ -704,6 +780,7 @@ public:
                     done.type = StreamEvent::DONE;
                     done.prompt_tokens = ws.prompt_tokens;
                     req->push_event(done);
+                    eng->release_slot_kv_if_oversized(sid);
                     free_slots.push_back(sid);
                 } else {
                     bool fin = handle_tokens(ws, &pr.first_token, 1);
@@ -712,6 +789,7 @@ public:
                         eng->save_exact_prefix_cache(sid, prompt_ids, pr.first_token);
                     }
                     if (fin) {
+                        eng->release_slot_kv_if_oversized(sid);
                         free_slots.push_back(sid);
                     } else {
                         active.emplace(sid, std::move(ws));
@@ -951,13 +1029,14 @@ static bool check_auth(const ServerCtx* sc, const HttpRequest& req) {
 }
 
 static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
+    constexpr size_t MAX_BODY_BYTES = 256ull * 1024ull * 1024ull; // 256 MiB (1M text prompts + 10+ base64 images!)
     size_t hdr_end = std::string::npos;
-    char tmp[8192];
+    std::vector<char> tmp(65536);
     while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
-        ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
         if (r <= 0) return false;
-        buf.append(tmp, (size_t)r);
-        if (buf.size() > 64 * 1024 * 1024) return false;
+        buf.append(tmp.data(), (size_t)r);
+        if (buf.size() > MAX_BODY_BYTES) return false;
     }
     std::string hdrs = buf.substr(0, hdr_end);
     buf.erase(0, hdr_end + 4);
@@ -1013,34 +1092,37 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
         while (true) {
             size_t crlf = std::string::npos;
             while ((crlf = buf.find("\r\n")) == std::string::npos) {
-                ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                 if (r <= 0) return false;
-                buf.append(tmp, (size_t)r);
+                buf.append(tmp.data(), (size_t)r);
             }
             size_t csz = (size_t)std::strtoull(buf.substr(0, crlf).c_str(), nullptr, 16);
             buf.erase(0, crlf + 2);
             if (csz == 0) {
                 while (buf.size() < 2) {
-                    ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                    ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                     if (r <= 0) return false;
-                    buf.append(tmp, (size_t)r);
+                    buf.append(tmp.data(), (size_t)r);
                 }
                 buf.erase(0, 2);
                 break;
             }
+            if (req.body.size() + csz > MAX_BODY_BYTES) return false;
             while (buf.size() < csz + 2) {
-                ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                 if (r <= 0) return false;
-                buf.append(tmp, (size_t)r);
+                buf.append(tmp.data(), (size_t)r);
             }
             req.body.append(buf, 0, csz);
             buf.erase(0, csz + 2);
         }
     } else if (content_length > 0) {
+        if (content_length > MAX_BODY_BYTES) return false;
+        if (buf.capacity() < content_length) buf.reserve(content_length);
         while (buf.size() < content_length) {
-            ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+            ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
             if (r <= 0) return false;
-            buf.append(tmp, (size_t)r);
+            buf.append(tmp.data(), (size_t)r);
         }
         req.body.assign(buf, 0, content_length);
         buf.erase(0, content_length);
@@ -1442,11 +1524,21 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
-    if (!pp.vis_file.empty()) {
-        if (load_and_unlink_vis_file(pp.vis_file, greq->vis_patches)) {
-            greq->vis_gh = pp.vis_gh;
-            greq->vis_gw = pp.vis_gw;
+    size_t exp_plen = greq->prompt_ids.size();
+    for (const auto& vs : pp.vis_images) {
+        VisImageData vd;
+        if (load_and_unlink_vis_file(vs.file, vd.patches)) {
+            vd.gh = vs.gh;
+            vd.gw = vs.gw;
+            uint32_t nm = (vd.gh * vd.gw) >> 2;
+            if (nm > 0u) exp_plen += (size_t)(nm - 1u);
+            greq->vis_images.push_back(std::move(vd));
         }
+    }
+    if (exp_plen >= sc->eng->max_ctx()) {
+        return send_http_json(fd, 400, "Bad Request",
+            "{\"error\":\"prompt length (" + std::to_string(exp_plen) + ") exceeds max_ctx (" + std::to_string(sc->eng->max_ctx()) + ")\"}",
+            req.keep_alive);
     }
     greq->max_tokens = pp.max_tokens;
     greq->temperature = pp.temperature;
@@ -1662,6 +1754,11 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
+    if (greq->prompt_ids.size() >= sc->eng->max_ctx()) {
+        return send_http_json(fd, 400, "Bad Request",
+            "{\"error\":\"prompt length (" + std::to_string(greq->prompt_ids.size()) + ") exceeds max_ctx (" + std::to_string(sc->eng->max_ctx()) + ")\"}",
+            req.keep_alive);
+    }
     greq->max_tokens = pp.max_tokens;
     greq->temperature = pp.temperature;
     greq->top_p = pp.top_p;
@@ -1789,11 +1886,21 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
-    if (!pp.vis_file.empty()) {
-        if (load_and_unlink_vis_file(pp.vis_file, greq->vis_patches)) {
-            greq->vis_gh = pp.vis_gh;
-            greq->vis_gw = pp.vis_gw;
+    size_t exp_plen = greq->prompt_ids.size();
+    for (const auto& vs : pp.vis_images) {
+        VisImageData vd;
+        if (load_and_unlink_vis_file(vs.file, vd.patches)) {
+            vd.gh = vs.gh;
+            vd.gw = vs.gw;
+            uint32_t nm = (vd.gh * vd.gw) >> 2;
+            if (nm > 0u) exp_plen += (size_t)(nm - 1u);
+            greq->vis_images.push_back(std::move(vd));
         }
+    }
+    if (exp_plen >= sc->eng->max_ctx()) {
+        return send_http_json(fd, 400, "Bad Request",
+            "{\"error\":\"prompt length (" + std::to_string(exp_plen) + ") exceeds max_ctx (" + std::to_string(sc->eng->max_ctx()) + ")\"}",
+            req.keep_alive);
     }
     greq->max_tokens = pp.max_tokens;
     greq->temperature = pp.temperature;
@@ -2021,7 +2128,7 @@ int main(int argc, char** argv) {
     std::string model_name = getenv("GLM53_MODEL_NAME")  ? getenv("GLM53_MODEL_NAME")  : "GLM-5.3-Flash-MLX-oQ4-MTP";
     std::string host       = getenv("GLM53_FLASH_HOST")  ? getenv("GLM53_FLASH_HOST")  : "0.0.0.0";
     int port               = getenv("GLM53_FLASH_PORT")  ? atoi(getenv("GLM53_FLASH_PORT")) : 8126;
-    uint32_t max_ctx       = getenv("GLM53_MAX_CTX")     ? (uint32_t)atoi(getenv("GLM53_MAX_CTX")) : 32768u;
+    uint32_t max_ctx       = getenv("GLM53_MAX_CTX")     ? (uint32_t)atoi(getenv("GLM53_MAX_CTX")) : 524288u;
     uint32_t slots         = getenv("GLM53_SLOTS")       ? (uint32_t)atoi(getenv("GLM53_SLOTS"))   : (uint32_t)Glm53Engine::MAX_SLOTS;
     int mtp_depth          = getenv("GLM53_MTP_DEPTH")   ? atoi(getenv("GLM53_MTP_DEPTH")) : 4;
     int batch_k            = getenv("GLM53_BATCH_K")     ? atoi(getenv("GLM53_BATCH_K"))   : 2;

@@ -141,10 +141,13 @@ def _normalize_tool_calls(tcs: Any) -> List[Dict[str, Any]]:
     return norm_tcs
 
 
-def extract_messages_and_image(
+MAX_IMAGES_PER_REQUEST = 32
+
+
+def extract_messages_and_images(
     messages: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], Optional[Tuple[np.ndarray, int, int]]]:
-    img_data: Optional[Tuple[np.ndarray, int, int]] = None
+) -> Tuple[List[Dict[str, Any]], List[Tuple[np.ndarray, int, int]]]:
+    images_data: List[Tuple[np.ndarray, int, int]] = []
     norm_msgs: List[Dict[str, Any]] = []
     for m in messages:
         role = m.get("role", "user")
@@ -162,15 +165,24 @@ def extract_messages_and_image(
                     url = part.get("image_url", {})
                     if isinstance(url, dict):
                         url = url.get("url", "")
-                    if img_data is None and url:
-                        img_data = preprocess_glm53_image(load_pil_image(url))
-                    new_parts.append({"type": "image"})
+                    if url:
+                        if len(images_data) >= MAX_IMAGES_PER_REQUEST:
+                            raise ValueError(f"Too many images in request (max {MAX_IMAGES_PER_REQUEST})")
+                        images_data.append(preprocess_glm53_image(load_pil_image(url)))
+                        new_parts.append({"type": "image"})
                 elif ptype == "image":
                     src = part.get("source", {})
-                    if img_data is None and isinstance(src, dict) and src.get("type") == "base64":
-                        raw = base64.b64decode(src.get("data", ""))
-                        img_data = preprocess_glm53_image(Image.open(io.BytesIO(raw)).convert("RGB"))
-                    new_parts.append({"type": "image"})
+                    if isinstance(src, dict):
+                        if len(images_data) >= MAX_IMAGES_PER_REQUEST:
+                            raise ValueError(f"Too many images in request (max {MAX_IMAGES_PER_REQUEST})")
+                        stype = src.get("type", "")
+                        if stype == "base64":
+                            raw = base64.b64decode(src.get("data", ""))
+                            images_data.append(preprocess_glm53_image(Image.open(io.BytesIO(raw)).convert("RGB")))
+                            new_parts.append({"type": "image"})
+                        elif stype == "url" and src.get("url"):
+                            images_data.append(preprocess_glm53_image(load_pil_image(src["url"])))
+                            new_parts.append({"type": "image"})
                 else:
                     new_parts.append(part)
             nm: Dict[str, Any] = {"role": role, "content": new_parts}
@@ -185,7 +197,7 @@ def extract_messages_and_image(
         if isinstance(m.get("reasoning_content"), str):
             nm["reasoning_content"] = m["reasoning_content"]
         norm_msgs.append(nm)
-    return norm_msgs, img_data
+    return norm_msgs, images_data
 
 
 def main():
@@ -197,11 +209,11 @@ def main():
         )
 
     MAX_CACHE = 64
-    full_cache: "OrderedDict[str, tuple[list[int], bool]]" = OrderedDict()
+    full_cache: "OrderedDict[bytes, tuple[list[int], bool]]" = OrderedDict()
     bpe_prefix_cache: "OrderedDict[bytes, list[int]]" = OrderedDict()
 
     def encode_with_prefix_lru(rendered: str) -> List[int]:
-        if len(rendered) >= 2048:
+        if 2048 <= len(rendered) <= 262144:
             # Two-Level \n\n BPE Prefix LRU: split at a clean \n\n boundary so tail-edit 4K/16K prompts tokenize ~30x faster!
             cut = rendered.rfind("\n\n", 0, len(rendered) - 64)
             if cut >= 1024:
@@ -215,9 +227,10 @@ def main():
                         bpe_prefix_cache.move_to_end(key)
                         return p_ids + list(tok.encode(tail, add_special_tokens=False))
                     p_ids = list(tok.encode(pref, add_special_tokens=False))
-                    bpe_prefix_cache[key] = p_ids
-                    if len(bpe_prefix_cache) > 16:
-                        bpe_prefix_cache.popitem(last=False)
+                    if len(p_ids) <= 65536:
+                        bpe_prefix_cache[key] = p_ids
+                        if len(bpe_prefix_cache) > 16:
+                            bpe_prefix_cache.popitem(last=False)
                     return p_ids + list(tok.encode(tail, add_special_tokens=False))
         return list(tok.encode(rendered, add_special_tokens=False))
     vis_seq = 0
@@ -262,6 +275,7 @@ def main():
             vis_file = ""
             vis_gh = 0
             vis_gw = 0
+            vis_images: List[Dict[str, Any]] = []
 
             if endpoint == "completions":
                 raw_prompt = body.get("prompt", "")
@@ -305,12 +319,16 @@ def main():
                 if tools:
                     tpl_kwargs["tools"] = tools
 
-                norm_msgs, img_data = extract_messages_and_image(messages)
-                if img_data is not None:
-                    patches_u16, vis_gh, vis_gw = img_data
-                    vis_seq += 1
-                    vis_file = f"/tmp/glm53_vis_{pid}_{vis_seq}.bin"
-                    patches_u16.tofile(vis_file)
+                norm_msgs, images_data = extract_messages_and_images(messages)
+                if images_data:
+                    for patches_u16, gh, gw in images_data:
+                        vis_seq += 1
+                        vf = f"/tmp/glm53_vis_{pid}_{vis_seq}.bin"
+                        patches_u16.tofile(vf)
+                        vis_images.append({"file": vf, "gh": int(gh), "gw": int(gw)})
+                    vis_file = vis_images[0]["file"]
+                    vis_gh = vis_images[0]["gh"]
+                    vis_gw = vis_images[0]["gw"]
                     rendered = tok.apply_chat_template(
                         norm_msgs, tokenize=False, add_generation_prompt=True, **tpl_kwargs
                     )
@@ -319,12 +337,14 @@ def main():
                     ids = list(tok.encode(rendered, add_special_tokens=False))
                     starts_in_think = bool(ids and ids[-1] == TOK_THINK_OPEN)
                 else:
-                    cache_key = json.dumps(
+                    cache_raw = json.dumps(
                         [norm_msgs, tpl_kwargs, bool(enable_thinking is not False)],
                         separators=(",", ":"),
                         ensure_ascii=False,
                     )
-                    hit = full_cache.get(cache_key)
+                    cache_ok = (len(cache_raw) <= 262144)
+                    cache_key = hashlib.blake2b(cache_raw.encode("utf-8"), digest_size=16).digest() if cache_ok else b""
+                    hit = full_cache.get(cache_key) if cache_ok else None
                     if hit is not None:
                         full_cache.move_to_end(cache_key)
                         ids, starts_in_think = hit
@@ -336,9 +356,10 @@ def main():
                             rendered = rendered + "</think>"
                         ids = encode_with_prefix_lru(rendered)
                         starts_in_think = bool(ids and ids[-1] == TOK_THINK_OPEN)
-                        full_cache[cache_key] = (ids, starts_in_think)
-                        if len(full_cache) > MAX_CACHE:
-                            full_cache.popitem(last=False)
+                        if cache_ok and len(ids) <= 65536:
+                            full_cache[cache_key] = (ids, starts_in_think)
+                            if len(full_cache) > MAX_CACHE:
+                                full_cache.popitem(last=False)
 
             out = {
                 "ok": True,
@@ -355,6 +376,7 @@ def main():
                 "vis_file": vis_file,
                 "vis_gh": vis_gh,
                 "vis_gw": vis_gw,
+                "vis_images": vis_images,
             }
         except Exception as exc:
             out = {"ok": False, "error": str(exc)}

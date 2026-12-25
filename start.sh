@@ -55,7 +55,7 @@ case "$cmd" in
       uv sync --project "$DIR"
     fi
     SLOTS="${GLM53_SLOTS:-64}"
-    MAX_CTX="${GLM53_MAX_CTX:-32768}"
+    MAX_CTX="${GLM53_MAX_CTX:-524288}"
     if [[ "${GLM53_USE_PYTHON_SERVER:-0}" == "1" ]]; then
       nohup /usr/sbin/taskpolicy -a -t 0 -l 0 caffeinate -dims "$DIR/.venv/bin/python" "$DIR/server.py" \
         --model "$MODEL" --host "$HOST" --port "$PORT" \

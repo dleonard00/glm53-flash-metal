@@ -44,6 +44,7 @@ struct MlaLayerCache {
 
 struct KVCacheSlot {
     uint32_t max_ctx = 0;
+    uint32_t kv_cap = 0; // Currently allocated MLA KV rows (elastically grown up to max_ctx!)
     uint32_t seq_len = 0;
     uint32_t mtp_pos = 0;
     uint32_t pending_kda_replay = 0;
@@ -64,13 +65,15 @@ struct KVCacheSlot {
     float verify_base_ms = 17.5f;
     float verify_slope_ms = 2.8f;
 
-    void allocate(MetalArena& arena, uint32_t max_context, bool with_mtp, uint32_t cap_rows = KdaLayerCache::MAX_CAP) {
+    // Fixed-size per-slot state (KDA conv/state/capture + MLA ring_k/ring_g + mtp_h_save).
+    // Independent of max_ctx (~345-390 MiB/slot); allocated ONCE per active slot!
+    void allocate_fixed(MetalArena& arena, uint32_t max_context, bool with_mtp, uint32_t cap_rows = KdaLayerCache::MAX_CAP) {
         max_ctx = max_context;
+        kv_cap = 0;
         seq_len = 0;
         mtp_pos = 0;
         pending_kda_replay = 0;
         use_big_cap = false;
-        uint32_t max_pools = (max_ctx / Glm53Config::IDX_KPOOL) + 2u;
         for (int l = 0; l < (int)Glm53Config::NUM_LAYERS; ++l) {
             if (!Glm53Config::is_mla_layer(l)) {
                 auto& k = kda[l];
@@ -88,19 +91,48 @@ struct KVCacheSlot {
                 k.cur = 0;
             } else {
                 auto& m = mla[l];
-                m.kv        = arena.alloc((size_t)max_ctx * Glm53Config::MLA_KV_LORA * 2ull);
+                m.kv        = Slice{};
                 m.ring_k    = arena.alloc((size_t)MlaLayerCache::RING_CAP * Glm53Config::IDX_HD * 2ull);
                 m.ring_g    = arena.alloc((size_t)MlaLayerCache::RING_CAP * Glm53Config::IDX_HD * 2ull);
-                m.pool_keys = arena.alloc((size_t)max_pools * Glm53Config::IDX_HD * 2ull);
+                m.pool_keys = Slice{};
             }
         }
         if (with_mtp) {
-            mtp_mla.kv        = arena.alloc((size_t)max_ctx * Glm53Config::MLA_KV_LORA * 2ull);
+            mtp_mla.kv        = Slice{};
             mtp_mla.ring_k    = arena.alloc((size_t)MlaLayerCache::RING_CAP * Glm53Config::IDX_HD * 2ull);
             mtp_mla.ring_g    = arena.alloc((size_t)MlaLayerCache::RING_CAP * Glm53Config::IDX_HD * 2ull);
-            mtp_mla.pool_keys = arena.alloc((size_t)max_pools * Glm53Config::IDX_HD * 2ull);
+            mtp_mla.pool_keys = Slice{};
         }
         mtp_h_save = arena.alloc((size_t)Glm53Config::H * 2ull);
+    }
+
+    // Elastic MLA KV + pool_keys allocation (12.75 KiB / token across 11 MLA + 1 MTP layers).
+    void allocate_mla_kv(MetalArena& kv_arena, uint32_t capacity, bool with_mtp) {
+        kv_cap = capacity;
+        uint32_t max_pools = (capacity / Glm53Config::IDX_KPOOL) + 2u;
+        for (int l = 0; l < (int)Glm53Config::NUM_LAYERS; ++l) {
+            if (Glm53Config::is_mla_layer(l)) {
+                auto& m = mla[l];
+                m.kv        = kv_arena.alloc((size_t)capacity * Glm53Config::MLA_KV_LORA * 2ull);
+                m.pool_keys = kv_arena.alloc((size_t)max_pools * Glm53Config::IDX_HD * 2ull);
+            }
+        }
+        if (with_mtp) {
+            mtp_mla.kv        = kv_arena.alloc((size_t)capacity * Glm53Config::MLA_KV_LORA * 2ull);
+            mtp_mla.pool_keys = kv_arena.alloc((size_t)max_pools * Glm53Config::IDX_HD * 2ull);
+        }
+    }
+
+    void clear_mla_kv_slices() {
+        kv_cap = 0;
+        for (int l = 0; l < (int)Glm53Config::NUM_LAYERS; ++l) {
+            if (Glm53Config::is_mla_layer(l)) {
+                mla[l].kv = Slice{};
+                mla[l].pool_keys = Slice{};
+            }
+        }
+        mtp_mla.kv = Slice{};
+        mtp_mla.pool_keys = Slice{};
     }
 
     void reset() {
@@ -332,15 +364,23 @@ public:
         }
         double t_after_w = now_s();
 
-        // Split Lazy kv_arena_: allocate scratch + slot 0 eagerly; slots 1..7 allocate lazily on first use!
+        // Split Lazy kv_arena_: allocate fixed-budget scratch + slot 0 (32K initial elastic KV);
+        // slots 1..63 allocate lazily on first use and ANY slot elastically grows up to max_ctx_!
         kv_arena_ = new MetalArena(ctx_, 2ull << 30, 3ull << 30, false, false);
         alloc_scratch(*kv_arena_, max_ctx_, load_vision);
         for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
             slot_arenas_[s] = nullptr;
+            slot_kv_arenas_[s] = nullptr;
             slot_allocated_[s] = false;
         }
+        total_elastic_kv_bytes_ = 0ull;
         ensure_slot_allocated(0u, false);
-        prefix_cache_.init_gpu(ctx_, max_ctx_);
+        uint32_t pfx_cap = std::min(max_ctx_, 32768u);
+        if (const char* pc = std::getenv("GLM53_PREFIX_MAX_CTX")) {
+            uint32_t v = (uint32_t)std::max(0, std::atoi(pc));
+            if (v > 0u) pfx_cap = std::min(max_ctx_, v);
+        }
+        prefix_cache_.init_gpu(ctx_, pfx_cap);
         mm_residency_commit(ctx_);
 
         if (const char* bp = std::getenv("GLM53_BAYES_PRUNE")) bayes_prune_ = (std::atoi(bp) != 0);
@@ -359,30 +399,186 @@ public:
         if (const char* kc = std::getenv("GLM53_KDA_CHUNK"))    use_kda_chunk_ = (std::atoi(kc) != 0);
 
         double dt = now_s() - t0;
-        size_t kv0_b = slot_arenas_[0] ? slot_arenas_[0]->total_allocated_bytes() : 0ull;
-        fprintf(stderr, "[engine] Ready in %.2fs (metal+pso+idx=%.2fs, weights=%.2fs, kv=%.2fs | w=%.2f GiB, scratch+slot0=%.2f GiB, lazy_slots=%u, mtp=%d, vision=%d)\n",
+        size_t kv0_b = (slot_arenas_[0] ? slot_arenas_[0]->total_allocated_bytes() : 0ull)
+                     + (slot_kv_arenas_[0] ? slot_kv_arenas_[0]->total_allocated_bytes() : 0ull);
+        fprintf(stderr, "[engine] Ready in %.2fs (metal+pso+idx=%.2fs, weights=%.2fs, kv=%.2fs | w=%.2f GiB, scratch+slot0=%.2f GiB, lazy_slots=%u, max_ctx=%u [elastic], pfx_cap=%u, mtp=%d, vision=%d)\n",
                 dt, t_after_pso - t0, t_after_w - t_after_pso, now_s() - t_after_w,
                 (double)weight_arena_->total_allocated_bytes() / (1024.0*1024.0*1024.0),
                 (double)(kv_arena_->total_allocated_bytes() + kv0_b) / (1024.0*1024.0*1024.0),
-                num_slots_, (int)w_.mtp.loaded, (int)w_.vision.loaded);
+                num_slots_, max_ctx_, prefix_cache_.max_ctx(), (int)w_.mtp.loaded, (int)w_.vision.loaded);
         return true;
     }
 
-    uint32_t slot_max_ctx(uint32_t slot) const {
-        if (slot < 4u)  return max_ctx_;
+    uint32_t init_slot_ctx(uint32_t slot) const {
+        if (slot < 4u)  return std::min(max_ctx_, 32768u);
         if (slot < 16u) return std::min(max_ctx_, 8192u);
         return std::min(max_ctx_, 4096u);
     }
 
+    // With elastic per-slot MLA KV growth, EVERY slot can serve up to max_ctx_!
+    uint32_t slot_max_ctx(uint32_t /*slot*/) const {
+        return max_ctx_;
+    }
+
+    uint32_t round_kv_tier(uint32_t needed) const {
+        static constexpr uint32_t TIERS[] = {
+            4096u, 8192u, 16384u, 32768u, 65536u,
+            131072u, 196608u, 262144u, 393216u, 524288u, 786432u, 1048576u
+        };
+        uint32_t req = std::min(needed, max_ctx_);
+        for (uint32_t t : TIERS) {
+            if (t >= req) return std::min(t, max_ctx_);
+        }
+        uint32_t rounded = (req + 65535u) & ~65535u;
+        return std::min(rounded, max_ctx_);
+    }
+
+    size_t estimate_mla_kv_bytes(uint32_t capacity) const {
+        uint32_t n_layers = w_.mtp.loaded ? 12u : 11u;
+        uint32_t max_pools = (capacity / Glm53Config::IDX_KPOOL) + 2u;
+        size_t per_l = ((size_t)capacity * Glm53Config::MLA_KV_LORA * 2ull + 4095ull) & ~4095ull;
+        per_l += ((size_t)max_pools * Glm53Config::IDX_HD * 2ull + 4095ull) & ~4095ull;
+        size_t raw = (size_t)n_layers * per_l;
+        constexpr size_t GRAN = 64ull << 20;
+        return (raw + GRAN - 1ull) & ~(GRAN - 1ull);
+    }
+
     void ensure_slot_allocated(uint32_t slot, bool commit = true) {
-        if (slot >= MAX_SLOTS || slot_allocated_[slot]) return;
-        uint32_t sctx = slot_max_ctx(slot);
-        uint32_t cap_r = (slot == 0u) ? KdaLayerCache::MAX_CAP : 4u;
-        size_t slab_mb = (slot == 0u) ? 832ull : ((slot < 4u) ? 704ull : ((slot < 16u) ? 480ull : 416ull));
-        slot_arenas_[slot] = new MetalArena(ctx_, slab_mb << 20, slab_mb << 20, false, false);
-        kv_[slot].allocate(*slot_arenas_[slot], sctx, w_.mtp.loaded, cap_r);
-        slot_allocated_[slot] = true;
-        if (commit) mm_residency_commit(ctx_);
+        if (slot >= MAX_SLOTS) return;
+        if (!slot_allocated_[slot]) {
+            uint32_t cap_r = (slot == 0u) ? KdaLayerCache::MAX_CAP : 4u;
+            size_t fixed_mb = (slot == 0u) ? 448ull : 384ull;
+            slot_arenas_[slot] = new MetalArena(ctx_, fixed_mb << 20, fixed_mb << 20, false, false);
+            kv_[slot].allocate_fixed(*slot_arenas_[slot], max_ctx_, w_.mtp.loaded, cap_r);
+            slot_allocated_[slot] = true;
+            uint32_t sctx = init_slot_ctx(slot);
+            ensure_slot_kv_capacity(slot, sctx, false, false);
+            if (commit) mm_residency_commit(ctx_);
+        } else if (kv_[slot].kv_cap == 0u) {
+            ensure_slot_kv_capacity(slot, init_slot_ctx(slot), false, commit);
+        }
+    }
+
+    bool ensure_slot_kv_capacity(uint32_t slot, uint32_t needed_tokens, bool preserve_data, bool commit = true) {
+        if (slot >= MAX_SLOTS) return false;
+        if (!slot_allocated_[slot]) ensure_slot_allocated(slot, false);
+        if (needed_tokens > max_ctx_) needed_tokens = max_ctx_;
+        if (kv_[slot].kv_cap >= needed_tokens && slot_kv_arenas_[slot] != nullptr) return true;
+
+        uint32_t old_cap = kv_[slot].kv_cap;
+        uint32_t new_cap = round_kv_tier(std::max(needed_tokens, init_slot_ctx(slot)));
+        size_t old_bytes = slot_kv_arenas_[slot] ? slot_kv_arenas_[slot]->total_slab_bytes() : 0ull;
+        size_t new_bytes = estimate_mla_kv_bytes(new_cap);
+
+        if (total_elastic_kv_bytes_ - old_bytes + new_bytes > GLOBAL_ELASTIC_KV_BUDGET) {
+            fprintf(stderr, "[engine] WARN: elastic KV budget exceeded for slot %u (%u -> %u tok, need %.2f GiB, cur=%.2f GiB / %.2f GiB)\n",
+                    slot, old_cap, new_cap, (double)new_bytes / (1024.0*1024.0*1024.0),
+                    (double)total_elastic_kv_bytes_ / (1024.0*1024.0*1024.0),
+                    (double)GLOBAL_ELASTIC_KV_BUDGET / (1024.0*1024.0*1024.0));
+            return false;
+        }
+
+        size_t slab_sz = std::min<size_t>(new_bytes, 4ull << 30);
+        if (!preserve_data || kv_[slot].seq_len == 0u || !slot_kv_arenas_[slot]) {
+            if (slot_kv_arenas_[slot]) {
+                total_elastic_kv_bytes_ -= old_bytes;
+                delete slot_kv_arenas_[slot];
+                slot_kv_arenas_[slot] = nullptr;
+                kv_[slot].clear_mla_kv_slices();
+            }
+            slot_kv_arenas_[slot] = new MetalArena(ctx_, slab_sz, new_bytes, false, false);
+            kv_[slot].allocate_mla_kv(*slot_kv_arenas_[slot], new_cap, w_.mtp.loaded);
+            total_elastic_kv_bytes_ += slot_kv_arenas_[slot]->total_slab_bytes();
+            if (commit) mm_residency_commit(ctx_);
+        } else {
+            // Mid-generation elastic growth: flush pending repools, GPU-DMA copy live KV + pools, then free old arena!
+            flush_pending_kda_replay(slot);
+            Slice old_kv[12], old_pl[12];
+            int mla_ls[11];
+            int mi = 0;
+            for (int l = 0; l < (int)Glm53Config::NUM_LAYERS; ++l) {
+                if (Glm53Config::is_mla_layer(l)) {
+                    mla_ls[mi] = l;
+                    old_kv[mi] = kv_[slot].mla[l].kv;
+                    old_pl[mi] = kv_[slot].mla[l].pool_keys;
+                    mi++;
+                }
+            }
+            old_kv[11] = kv_[slot].mtp_mla.kv;
+            old_pl[11] = kv_[slot].mtp_mla.pool_keys;
+
+            MetalArena* old_arena = slot_kv_arenas_[slot];
+            MetalArena* new_arena = new MetalArena(ctx_, slab_sz, new_bytes, false, false);
+            kv_[slot].allocate_mla_kv(*new_arena, new_cap, w_.mtp.loaded);
+            mm_residency_commit(ctx_);
+
+            uint32_t old_pools = (old_cap / Glm53Config::IDX_KPOOL) + 2u;
+            uint32_t copy_kv_main = std::min(old_cap, kv_[slot].seq_len + 16u);
+            uint32_t copy_pl_main = std::min(old_pools, (copy_kv_main / Glm53Config::IDX_KPOOL) + 1u);
+            uint32_t copy_kv_mtp  = std::min(old_cap, kv_[slot].mtp_pos + 16u);
+            uint32_t copy_pl_mtp  = std::min(old_pools, (copy_kv_mtp / Glm53Config::IDX_KPOOL) + 1u);
+
+            mm_cmd_begin(ctx_);
+            mm_enc_begin(ctx_);
+            for (int i = 0; i < 11; ++i) {
+                const auto& dst_m = kv_[slot].mla[mla_ls[i]];
+                if (copy_kv_main > 0u && old_kv[i].buf) {
+                    mm_enc_copy_buf(ctx_, old_kv[i].buf, old_kv[i].offset,
+                                    dst_m.kv.buf, dst_m.kv.offset,
+                                    (size_t)copy_kv_main * Glm53Config::MLA_KV_LORA * 2ull);
+                }
+                if (copy_pl_main > 0u && old_pl[i].buf) {
+                    mm_enc_copy_buf(ctx_, old_pl[i].buf, old_pl[i].offset,
+                                    dst_m.pool_keys.buf, dst_m.pool_keys.offset,
+                                    (size_t)copy_pl_main * Glm53Config::IDX_HD * 2ull);
+                }
+            }
+            if (w_.mtp.loaded) {
+                const auto& dst_m = kv_[slot].mtp_mla;
+                if (copy_kv_mtp > 0u && old_kv[11].buf) {
+                    mm_enc_copy_buf(ctx_, old_kv[11].buf, old_kv[11].offset,
+                                    dst_m.kv.buf, dst_m.kv.offset,
+                                    (size_t)copy_kv_mtp * Glm53Config::MLA_KV_LORA * 2ull);
+                }
+                if (copy_pl_mtp > 0u && old_pl[11].buf) {
+                    mm_enc_copy_buf(ctx_, old_pl[11].buf, old_pl[11].offset,
+                                    dst_m.pool_keys.buf, dst_m.pool_keys.offset,
+                                    (size_t)copy_pl_mtp * Glm53Config::IDX_HD * 2ull);
+                }
+            }
+            mm_enc_end(ctx_);
+            mm_cmd_submit_and_wait(ctx_, nullptr);
+
+            total_elastic_kv_bytes_ -= old_bytes;
+            delete old_arena;
+            slot_kv_arenas_[slot] = new_arena;
+            total_elastic_kv_bytes_ += new_arena->total_slab_bytes();
+            if (commit) mm_residency_commit(ctx_);
+        }
+        if (new_cap > init_slot_ctx(slot)) {
+            fprintf(stderr, "[engine] Elastic KV slot %u: %u -> %u tok (%.2f GiB, total_kv=%.2f GiB)\n",
+                    slot, old_cap, new_cap,
+                    (double)slot_kv_arenas_[slot]->total_slab_bytes() / (1024.0*1024.0*1024.0),
+                    (double)total_elastic_kv_bytes_ / (1024.0*1024.0*1024.0));
+        }
+        return true;
+    }
+
+    // Reclaim oversized (> init_slot_ctx) elastic KV slabs back to OS once a long-context request finishes!
+    // Zero-cost no-op on normal short-context requests (kv_cap <= init_slot_ctx).
+    void release_slot_kv_if_oversized(uint32_t slot) {
+        if (slot >= MAX_SLOTS || !slot_allocated_[slot] || !slot_kv_arenas_[slot]) return;
+        if (kv_[slot].kv_cap <= init_slot_ctx(slot)) return;
+        size_t freed_b = slot_kv_arenas_[slot]->total_slab_bytes();
+        uint32_t old_cap = kv_[slot].kv_cap;
+        total_elastic_kv_bytes_ -= freed_b;
+        delete slot_kv_arenas_[slot];
+        slot_kv_arenas_[slot] = nullptr;
+        kv_[slot].clear_mla_kv_slices();
+        mm_residency_commit(ctx_);
+        fprintf(stderr, "[engine] Elastic KV slot %u reclaimed (%u tok, -%.2f GiB, total_kv=%.2f GiB)\n",
+                slot, old_cap, (double)freed_b / (1024.0*1024.0*1024.0),
+                (double)total_elastic_kv_bytes_ / (1024.0*1024.0*1024.0));
     }
 
     void ensure_c1_big_cap_allocated() {
@@ -408,7 +604,7 @@ public:
         bool any = false;
         for (uint32_t i = 0; i < n_slots; ++i) {
             uint32_t s = slots[i];
-            if (s < MAX_SLOTS && !slot_allocated_[s]) {
+            if (s < MAX_SLOTS && (!slot_allocated_[s] || kv_[s].kv_cap == 0u)) {
                 ensure_slot_allocated(s, false);
                 any = true;
             }
@@ -419,12 +615,16 @@ public:
     void destroy() {
         if (!ctx_) return;
         prefix_cache_.destroy();
+        if (vis_multi_buf_) { mm_buf_free(ctx_, vis_multi_buf_); vis_multi_buf_ = nullptr; vis_multi_cap_tokens_ = 0; }
         mm_residency_release(ctx_);
         for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            delete slot_kv_arenas_[s];
+            slot_kv_arenas_[s] = nullptr;
             delete slot_arenas_[s];
             slot_arenas_[s] = nullptr;
             slot_allocated_[s] = false;
         }
+        total_elastic_kv_bytes_ = 0ull;
         delete c1_big_cap_arena_; c1_big_cap_arena_ = nullptr;
         delete kv_arena_; kv_arena_ = nullptr;
         delete weight_arena_; weight_arena_ = nullptr;
@@ -452,10 +652,16 @@ public:
         return (const float*)s_logits_.cpu_ptr + (size_t)row * Glm53Config::VOCAB_SIZE;
     }
 
-    // ---- Native Metal 4.1 24-Layer Vision Encoder ----
+    struct VisionImageInput {
+        const uint16_t* patches = nullptr;
+        uint32_t grid_h = 0;
+        uint32_t grid_w = 0;
+    };
+
+    // ---- Native Metal 4.1 24-Layer Vision Encoder (Single + Multi-Image up to 16+ images!) ----
     // patches_bf16: [N_patches, 1176] uint16 (BF16 in [2, 14, 14, 3] layout), grid_h/grid_w even.
-    // Writes [N_merged, 4096] BF16 into s_vis_out_ and returns N_merged = (grid_h/2)*(grid_w/2).
-    uint32_t encode_vision_image(const uint16_t* patches_bf16, uint32_t grid_h, uint32_t grid_w) {
+    // Writes [N_merged, 4096] BF16 into out_gpu_addr and returns N_merged = (grid_h/2)*(grid_w/2).
+    uint32_t encode_vision_single_to(const uint16_t* patches_bf16, uint32_t grid_h, uint32_t grid_w, uint64_t out_gpu_addr) {
         if (!w_.vision.loaded) return 0u;
         uint32_t N = grid_h * grid_w;
         if (N == 0u || N > MAX_VIS_PATCHES || (grid_h & 1u) || (grid_w & 1u)) {
@@ -597,13 +803,77 @@ public:
                               &ep, sizeof(ep), (ep.n + 1023u) / 1024u, 1, 1, 256);
             mm_enc_barrier(ctx_);
         }
-        encode_bf16_linear(s_vis_mg_.gpu_addr, vw.merger_down_w.gpu_addr, s_vis_out_.gpu_addr, N_merged, 4096u, 10240u, 1u);
+        encode_bf16_linear(s_vis_mg_.gpu_addr, vw.merger_down_w.gpu_addr, out_gpu_addr, N_merged, 4096u, 10240u, 1u);
         mm_enc_barrier(ctx_);
 
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
-        vis_cached_tokens_ = N_merged;
         return N_merged;
+    }
+
+    uint32_t encode_vision_image(const uint16_t* patches_bf16, uint32_t grid_h, uint32_t grid_w) {
+        uint32_t nm = encode_vision_single_to(patches_bf16, grid_h, grid_w, s_vis_out_.gpu_addr);
+        active_vis_out_addr_ = s_vis_out_.gpu_addr;
+        vis_cached_tokens_ = nm;
+        return nm;
+    }
+
+    // Encode 1..N images independently through the 24L ViT, storing concatenated [sum(N_merged), 4096] embeddings.
+    uint32_t encode_vision_images(const std::vector<VisionImageInput>& imgs, std::vector<uint32_t>& out_counts) {
+        out_counts.clear();
+        vis_cached_tokens_ = 0u;
+        active_vis_out_addr_ = s_vis_out_.gpu_addr;
+        if (!w_.vision.loaded || imgs.empty()) return 0u;
+        if (imgs.size() == 1u) {
+            uint32_t nm = encode_vision_image(imgs[0].patches, imgs[0].grid_h, imgs[0].grid_w);
+            out_counts.push_back(nm);
+            return nm;
+        }
+        size_t total_expected = 0u;
+        for (const auto& im : imgs) {
+            if (!im.patches || im.grid_h == 0u || im.grid_w == 0u || (im.grid_h & 1u) || (im.grid_w & 1u)) continue;
+            uint32_t N = im.grid_h * im.grid_w;
+            if (N > MAX_VIS_PATCHES) continue;
+            total_expected += (size_t)(N >> 2);
+        }
+        if (total_expected == 0u) return 0u;
+        constexpr size_t SINGLE_CAP = (size_t)(MAX_VIS_PATCHES >> 2);
+        uint64_t base_addr = s_vis_out_.gpu_addr;
+        if (total_expected > SINGLE_CAP) {
+            if (!vis_multi_buf_ || vis_multi_cap_tokens_ < total_expected) {
+                if (vis_multi_buf_) { mm_buf_free(ctx_, vis_multi_buf_); vis_multi_buf_ = nullptr; vis_multi_cap_tokens_ = 0; }
+                size_t bytes = total_expected * Glm53Config::H * 2ull;
+                vis_multi_buf_ = mm_buf_alloc(ctx_, bytes);
+                if (!vis_multi_buf_) {
+                    fprintf(stderr, "[vision] FATAL: failed to alloc multi-image buffer (%.2f MiB)\n", (double)bytes / (1024.0*1024.0));
+                    return 0u;
+                }
+                vis_multi_cap_tokens_ = total_expected;
+                mm_residency_commit(ctx_);
+            }
+            base_addr = mm_buf_gpu_addr(vis_multi_buf_);
+        }
+        size_t off_toks = 0u;
+        out_counts.reserve(imgs.size());
+        for (const auto& im : imgs) {
+            uint64_t dst_addr = base_addr + (uint64_t)off_toks * Glm53Config::H * 2ull;
+            uint32_t nm = (im.patches) ? encode_vision_single_to(im.patches, im.grid_h, im.grid_w, dst_addr) : 0u;
+            out_counts.push_back(nm);
+            off_toks += nm;
+        }
+        active_vis_out_addr_ = base_addr;
+        vis_cached_tokens_ = (uint32_t)off_toks;
+        return (uint32_t)off_toks;
+    }
+
+    void release_vis_multi_if_large() {
+        if (vis_multi_buf_) {
+            mm_buf_free(ctx_, vis_multi_buf_);
+            vis_multi_buf_ = nullptr;
+            vis_multi_cap_tokens_ = 0;
+            active_vis_out_addr_ = s_vis_out_.gpu_addr;
+            mm_residency_commit(ctx_);
+        }
     }
 
     // ---- Flush deferred KDA rollback replay for a slot (or multiple slots) ----
@@ -635,6 +905,10 @@ public:
         flush_pending_kda_replay(slot);
         auto& kv = kv_[slot];
         uint32_t start_pos = kv.seq_len;
+        if (!ensure_slot_kv_capacity(slot, start_pos + B, start_pos > 0u)) {
+            fprintf(stderr, "[engine] FATAL: elastic KV capacity exhausted on slot %u (need %u)\n", slot, start_pos + B);
+            return -1;
+        }
         std::memcpy(s_token_ids_.cpu_ptr, ids, B * sizeof(int32_t));
         if (img_idx) std::memcpy(s_img_idx_.cpu_ptr, img_idx, B * sizeof(int32_t));
         if (cand_temp > 1e-6f) std::memset(s_cand_cnt_.cpu_ptr, 0, MAX_VERIFY * sizeof(uint32_t));
@@ -643,9 +917,10 @@ public:
         mm_enc_begin(ctx_);
 
         if (img_idx) {
+            uint64_t vis_addr = active_vis_out_addr_ ? active_vis_out_addr_ : s_vis_out_.gpu_addr;
             struct { uint32_t B, H, hc_mult; int32_t img_tok; } ep{B, Glm53Config::H, Glm53Config::HC_MULT, 154854};
             bind_and_dispatch(pso_embed_splice_,
-                              {s_token_ids_.gpu_addr, s_img_idx_.gpu_addr, s_vis_out_.gpu_addr,
+                              {s_token_ids_.gpu_addr, s_img_idx_.gpu_addr, vis_addr,
                                w_.embed_tokens.w.gpu_addr, w_.embed_tokens.s.gpu_addr, w_.embed_tokens.b.gpu_addr,
                                s_hc_a_.gpu_addr},
                               &ep, sizeof(ep), (Glm53Config::H / 4u + 255u) / 256u, B, 1, 256);
@@ -861,6 +1136,7 @@ public:
         if (B_tot == 0u || B_tot > MAX_CHUNK) return false;
         ensure_slots_allocated(slots, n_slots);
         for (uint32_t i = 0; i < n_slots; ++i) {
+            if (!ensure_slot_kv_capacity(slots[i], lens[i] + 256u, false)) return false;
             auto& kv = kv_[slots[i]];
             kv.reset();
             kv.state_dirty = true;
@@ -1060,6 +1336,10 @@ public:
                                bool use_prefix_cache = true, bool has_vision_img = false) {
         ensure_slot_allocated(slot);
         PrefillResult res{};
+        size_t n = prompt_ids.size();
+        if (n == 0u || n >= max_ctx_) return res;
+        uint32_t want_cap = (uint32_t)std::min<size_t>(n + 256u, max_ctx_);
+        if (!ensure_slot_kv_capacity(slot, want_cap, false)) return res;
         auto& kv = kv_[slot];
         kv.reset();
         kv.state_dirty = true;
@@ -1067,10 +1347,10 @@ public:
         kv.rng = SplitMix64(sp.seed);
         kv.pld.reset(prompt_ids.data(), prompt_ids.size());
 
-        size_t n = prompt_ids.size();
         size_t off = 0;
         std::vector<uint16_t> prev_h(Glm53Config::H);
         bool has_prev = false;
+        const bool pfx_eligible = use_prefix_cache && !has_vision_img && (n <= prefix_cache_.max_ctx());
 
         // Build per-token image index mapping if vision image was encoded
         std::vector<int32_t> img_map;
@@ -1085,7 +1365,7 @@ public:
         }
 
         // 0. Move 37 Zero-Cost Exact-Repeat Full-Prompt Cache (0 forward pass -> < 3 ms exact warm TTFT!)
-        if (use_prefix_cache && !has_vision_img && sp.temperature <= 1e-6f && n >= 256u) {
+        if (pfx_eligible && sp.temperature <= 1e-6f && n >= 256u) {
             const PrefixSnapshot* exact = prefix_cache_.find_exact(prompt_ids.data(), n);
             if (exact) {
                 prefix_cache_.restore_exact(*exact, kv);
@@ -1108,10 +1388,10 @@ public:
         }
 
         bool do_prime = prime_mtp && w_.mtp.loaded && n > 1;
-        // Pick an automatic near-end prefix cache checkpoint for long prompts (>= 512 tok)
+        // Pick an automatic near-end prefix cache checkpoint for prompts within prefix_cache_.max_ctx()
         // so subsequent prompts sharing the system/document prefix with a different question get ~99% cache hit!
         size_t near_end_snap = 0;
-        if (use_prefix_cache && !has_vision_img && n >= 160) {
+        if (pfx_eligible && n >= 160) {
             size_t turn_snap = 0;
             for (size_t i = n - 8; i > off + 128; --i) {
                 if (prompt_ids[i] == 154827 || prompt_ids[i] == 154828) {
@@ -1200,7 +1480,7 @@ public:
             }
 
             // Save exact 4-aligned prefix cache snapshot at chunk boundary or near_end_snap!
-            if (use_prefix_cache && !has_vision_img && !is_last && off >= 128 && (off & 3u) == 0u) {
+            if (pfx_eligible && !is_last && off >= 128 && (off & 3u) == 0u) {
                 if (off == near_end_snap || (off % MAX_CHUNK == 0u)) {
                     prefix_cache_.save(kv, prompt_ids.data(), off, prev_h.data());
                 }
@@ -1227,7 +1507,8 @@ public:
 
     // Deferred post-TTFT exact full-prompt cache save (0.00 ms added to cold TTFT!)
     void save_exact_prefix_cache(uint32_t slot, const std::vector<int32_t>& prompt_ids, int32_t first_tok) {
-        if (slot >= MAX_SLOTS || !slot_allocated_[slot] || first_tok < 0 || prompt_ids.size() < 256u) return;
+        if (slot >= MAX_SLOTS || !slot_allocated_[slot] || first_tok < 0 ||
+            prompt_ids.size() < 256u || prompt_ids.size() > prefix_cache_.max_ctx()) return;
         const auto& kv = kv_[slot];
         if (kv.seq_len != prompt_ids.size()) return;
         prefix_cache_.save_exact(kv, prompt_ids.data(), prompt_ids.size(), kv.mtp_h_save.cpu_ptr, first_tok);
@@ -1244,8 +1525,14 @@ public:
                          std::vector<int32_t>& emitted_out, bool enable_pld = true) {
         ensure_slot_allocated(slot);
         auto& kv = kv_[slot];
+        uint32_t need_cap = std::min(max_ctx_, std::max(kv.seq_len + 136u, kv.mtp_pos + 16u));
+        ensure_slot_kv_capacity(slot, need_cap, true);
+        uint32_t eff_lim = kv.kv_cap;
         bool is_greedy = (kv.sp.temperature <= 1e-6f);
         int draft_cap = std::min(std::max(max_depth, 1), 5);
+        if (kv.seq_len + (uint32_t)draft_cap + 2u > eff_lim) {
+            draft_cap = std::max(1, (int)eff_lim - (int)kv.seq_len - 2);
+        }
 
         int32_t verify_ids[128];
         verify_ids[0] = anchor;
@@ -1253,9 +1540,9 @@ public:
         int n_b1 = 0;
         uint32_t br1_off = 0u;
         bool used_pld = false;
-        if (is_greedy && enable_pld && kv.seq_len + 8u < kv.max_ctx) {
+        if (is_greedy && enable_pld && kv.seq_len + 8u < eff_lim) {
             int pld_max = (kv.pld.prompt_len >= 128u) ? kv.pld.escalated_cap(15, 127) : 5;
-            int room_pld = (int)(kv.max_ctx - kv.seq_len - 2u);
+            int room_pld = (int)(eff_lim - kv.seq_len - 2u);
             pld_max = std::min(pld_max, std::min(127, room_pld));
             int bypass_cap = (kv.pld.prompt_len >= 128u) ? std::min(63, room_pld) : std::min(5, room_pld);
             if (pld_max >= 3) {
@@ -1772,6 +2059,10 @@ public:
                            bool use_q4_head, int32_t* out_tok0, int32_t* out_tok1, int32_t* out_cnt) {
         if (n_slots == 0u || n_slots > MAX_SLOTS) return;
         ensure_slots_allocated(slots, n_slots);
+        for (uint32_t i = 0; i < n_slots; ++i) {
+            uint32_t s = slots[i];
+            ensure_slot_kv_capacity(s, std::min(max_ctx_, std::max(kv_[s].seq_len + 8u, kv_[s].mtp_pos + 8u)), true);
+        }
         const AffineLinear& draft_head = use_q4_head ? w_.lm_head_q4 : w_.lm_head;
 
         // 1. Batched d=1 MTP Draft across all n_slots (+ deferred KDA rollback replay!) in ONE command buffer!
@@ -1881,6 +2172,10 @@ public:
                        int32_t* out_tok0, int32_t* out_tok1, int32_t* out_cnt) {
         if (n_slots == 0u || n_slots > MAX_SLOTS) return;
         ensure_slots_allocated(slots, n_slots);
+        for (uint32_t i = 0; i < n_slots; ++i) {
+            uint32_t s = slots[i];
+            ensure_slot_kv_capacity(s, std::min(max_ctx_, kv_[s].seq_len + 4u), true);
+        }
         double t_v0 = now_s();
         forward_batch_slots(slots, n_slots, anchors, 1u, false);
         mtp_stats_.verify_ms += (now_s() - t_v0) * 1000.0;
@@ -1915,6 +2210,10 @@ public:
                            const int32_t* rem_tokens = nullptr) {
         if (n_slots == 0u || n_slots > MAX_SLOTS) return;
         ensure_slots_allocated(slots, n_slots);
+        for (uint32_t i = 0; i < n_slots; ++i) {
+            uint32_t s = slots[i];
+            ensure_slot_kv_capacity(s, std::min(max_ctx_, std::max(kv_[s].seq_len + 12u, kv_[s].mtp_pos + 12u)), true);
+        }
         const AffineLinear& draft_head = use_q4_head ? w_.lm_head_q4 : w_.lm_head;
         const uint32_t max_k = (n_slots <= 16u) ? ((c4_max_k_ >= 3u) ? 3u : 2u) : c_hi_max_k_;
         const uint32_t m_cap = (n_slots <= 4u) ? c4_m_cap_ : ((n_slots <= 8u) ? c8_m_cap_ : ((n_slots <= 16u) ? c16_m_cap_ : ((n_slots <= 32u) ? c32_m_cap_ : c64_m_cap_)));
@@ -2393,10 +2692,17 @@ private:
     MetalArena* weight_arena_ = nullptr;
     MetalArena* kv_arena_ = nullptr;
     MetalArena* slot_arenas_[MAX_SLOTS]{};
+    MetalArena* slot_kv_arenas_[MAX_SLOTS]{};
     bool slot_allocated_[MAX_SLOTS]{};
+    size_t total_elastic_kv_bytes_ = 0ull;
+    static constexpr size_t GLOBAL_ELASTIC_KV_BUDGET = 160ull << 30; // 160 GiB elastic KV safety ceiling (total RSS << 445 GiB!)
     uint32_t max_ctx_ = 20480u;
     uint32_t num_slots_ = MAX_SLOTS;
     uint32_t vis_cached_tokens_ = 0u;
+    MMBuffer* vis_multi_buf_ = nullptr;
+    size_t vis_multi_cap_tokens_ = 0u;
+    uint64_t active_vis_out_addr_ = 0ull;
+    size_t idx_scores_cap_floats_ = 0u;
     bool bayes_prune_ = true;
     bool c4_rstar_ = true;
     uint32_t c4_m_cap_ = 20u;
@@ -2496,8 +2802,11 @@ private:
     Slice s_vis_qkv_, s_vis_q_, s_vis_k_, s_vis_v_, s_vis_g_, s_vis_u_;
     Slice s_vis_m1_, s_vis_m2_, s_vis_mg_, s_vis_mu_, s_vis_out_;
 
-    void alloc_scratch(MetalArena& a, uint32_t max_ctx, bool with_vision) {
+    void alloc_scratch(MetalArena& a, uint32_t /*max_ctx*/, bool with_vision) {
         size_t B = MAX_CHUNK;
+        // Fixed 132 MiB indexer score scratch (identical to 32K baseline -> ZERO cold RSS bloat at 1M context!).
+        // Long-context (>32K) prefills automatically sub-tile score+topk within idx_scores_cap_floats_.
+        idx_scores_cap_floats_ = B * (32768u / 4u + 2u);
         s_token_ids_  = a.alloc(B * sizeof(int32_t));
         s_img_idx_    = a.alloc(B * sizeof(int32_t));
         s_hc_a_       = a.alloc(B * 4ull * 4096 * 2);
@@ -2514,7 +2823,7 @@ private:
         size_t sz_kda = al256(B*8192*2)*9 + al256(B*8192*4) + al256(B*128*2)*2 + al256(B*64*2);
         size_t sz_mla = al256(B*1536*2) + al256(B*16384*2)*2 + al256(B*512*2) + al256(B*64ull*512*2)*2
                       + al256(B*128*2) + al256(B*128*4) + al256(B*4096*2) + al256(B*32*2)
-                      + al256(B*(max_ctx/4u+2u)*4) + al256(B*Glm53Config::IDX_OUT_W*4);
+                      + al256(idx_scores_cap_floats_ * sizeof(float)) + al256(B*Glm53Config::IDX_OUT_W*4);
         size_t sz_moe = al256(B*Glm53Config::DENSE_I*2)*2 + al256(B*Glm53Config::NUM_EXPERTS*4)
                       + al256(B*Glm53Config::TOP_K*4)*2 + al256(B*Glm53Config::TOP_K*Glm53Config::MOE_INTER*2)
                       + al256(B*Glm53Config::TOP_K*Glm53Config::H*2) + al256(B*Glm53Config::MOE_INTER*2)*2
@@ -2560,7 +2869,7 @@ private:
             s_idx_g_      = carve(c, B * 128 * sizeof(float));
             s_idx_q_      = carve(c, B * 4096 * 2);
             s_idx_w_      = carve(c, B * 32 * 2);
-            s_idx_scores_ = carve(c, B * (max_ctx / 4u + 2u) * sizeof(float));
+            s_idx_scores_ = carve(c, idx_scores_cap_floats_ * sizeof(float));
             s_idx_sel_    = carve(c, B * Glm53Config::IDX_OUT_W * sizeof(int32_t));
         }
         {
@@ -3324,25 +3633,51 @@ private:
                               &ep, sizeof(ep), 512, (B + 11u) / 12u, 1, 128);
         }
         if (use_sparse) {
-            struct { uint32_t B, start_pos, n_pools; float inv_sqrt_hd; } sp{
-                B, start_pos, total_pools, 1.0f / std::sqrt(32.0f * 128.0f)
+            size_t max_sub_raw = idx_scores_cap_floats_ / std::max<size_t>(total_pools, 1u);
+            uint32_t max_b_sub = (max_sub_raw >= 16u) ? (uint32_t)(max_sub_raw & ~15ull) : (uint32_t)std::max<size_t>(1u, max_sub_raw);
+            auto dispatch_idx_score = [&](uint32_t b_off, uint32_t cur_b, uint32_t cur_start, uint32_t cur_pools) {
+                if (cur_pools <= Glm53Config::IDX_SELECT_P) return;
+                struct { uint32_t B, start_pos, n_pools; float inv_sqrt_hd; } sp{
+                    cur_b, cur_start, cur_pools, 1.0f / std::sqrt(32.0f * 128.0f)
+                };
+                uint64_t q_addr = s_idx_q_.gpu_addr + (uint64_t)b_off * 4096ull * 2ull;
+                uint64_t w_addr = s_idx_w_.gpu_addr + (uint64_t)b_off * 32ull * 2ull;
+                if (cur_b >= 8u || (cur_b >= 2u && cur_pools > 8192u)) {
+                    bind_and_dispatch(pso_mla_idx_score_r4_,
+                                      {q_addr, c.pool_keys.gpu_addr, w_addr, s_idx_scores_.gpu_addr},
+                                      &sp, sizeof(sp), (cur_pools + 31u) >> 5, (cur_b + 15u) >> 4, 1, 256);
+                } else {
+                    bind_and_dispatch(pso_mla_idx_score_nax_,
+                                      {q_addr, c.pool_keys.gpu_addr, w_addr, s_idx_scores_.gpu_addr},
+                                      &sp, sizeof(sp), (cur_pools + 63u) >> 6, cur_b, 1, 128);
+                }
             };
-            if (B >= 8u) {
-                bind_and_dispatch(pso_mla_idx_score_r4_,
-                                  {s_idx_q_.gpu_addr, c.pool_keys.gpu_addr, s_idx_w_.gpu_addr, s_idx_scores_.gpu_addr},
-                                  &sp, sizeof(sp), (total_pools + 31u) >> 5, (B + 15u) >> 4, 1, 256);
-            } else {
-                bind_and_dispatch(pso_mla_idx_score_nax_,
-                                  {s_idx_q_.gpu_addr, c.pool_keys.gpu_addr, s_idx_w_.gpu_addr, s_idx_scores_.gpu_addr},
-                                  &sp, sizeof(sp), (total_pools + 63u) >> 6, B, 1, 128);
+            // Overlap first sub-batch score with embed_q above!
+            uint32_t b0_len = std::min(B, max_b_sub);
+            uint32_t p0_cnt = (start_pos + b0_len) / Glm53Config::IDX_KPOOL;
+            dispatch_idx_score(0u, b0_len, start_pos, p0_cnt);
+            mm_enc_barrier(ctx_);
+            {
+                struct { uint32_t B, start_pos, n_pools, select_pools; } tp{b0_len, start_pos, p0_cnt, Glm53Config::IDX_SELECT_P};
+                bind_and_dispatch(pso_mla_idx_topk_r8_, {s_idx_scores_.gpu_addr, s_idx_sel_.gpu_addr},
+                                  &tp, sizeof(tp), b0_len, 1, 1, 256);
+                mm_enc_barrier(ctx_);
             }
-        }
-        mm_enc_barrier(ctx_);
-
-        if (use_sparse) {
-            struct { uint32_t B, start_pos, n_pools, select_pools; } tp{B, start_pos, total_pools, Glm53Config::IDX_SELECT_P};
-            bind_and_dispatch(pso_mla_idx_topk_r8_, {s_idx_scores_.gpu_addr, s_idx_sel_.gpu_addr},
-                              &tp, sizeof(tp), B, 1, 1, 256);
+            for (uint32_t b_off = b0_len; b_off < B; b_off += max_b_sub) {
+                uint32_t cur_b = std::min(max_b_sub, B - b_off);
+                uint32_t cur_start = start_pos + b_off;
+                uint32_t cur_pools = (cur_start + cur_b) / Glm53Config::IDX_KPOOL;
+                if (cur_pools > Glm53Config::IDX_SELECT_P) {
+                    dispatch_idx_score(b_off, cur_b, cur_start, cur_pools);
+                    mm_enc_barrier(ctx_);
+                }
+                struct { uint32_t B, start_pos, n_pools, select_pools; } tp{cur_b, cur_start, cur_pools, Glm53Config::IDX_SELECT_P};
+                bind_and_dispatch(pso_mla_idx_topk_r8_,
+                                  {s_idx_scores_.gpu_addr, s_idx_sel_.gpu_addr + (uint64_t)b_off * Glm53Config::IDX_OUT_W * sizeof(int32_t)},
+                                  &tp, sizeof(tp), cur_b, 1, 1, 256);
+                mm_enc_barrier(ctx_);
+            }
+        } else {
             mm_enc_barrier(ctx_);
         }
 
@@ -3506,39 +3841,100 @@ private:
                               &ep, sizeof(ep), 512, (B_tot + 11u) / 12u, 1, 128);
         }
         if (any_sparse) {
-            uint64_t sc_stride = (uint64_t)(max_ctx_ / 4u + 2u) * sizeof(float);
-            for (uint32_t i = 0; i < n_slots; ++i) {
-                uint32_t s = slots[i];
-                const auto& c = (l >= 0) ? kv_[s].mla[l] : kv_[s].mtp_mla;
-                uint32_t start_pos = ((l >= 0) ? kv_[s].seq_len : kv_[s].mtp_pos) + pos_offset;
-                uint32_t tot_p = (start_pos + k_arr[i]) / Glm53Config::IDX_KPOOL;
-                if (tot_p <= Glm53Config::IDX_SELECT_P) continue;
-                struct { uint32_t B, start_pos, n_pools; float inv_sqrt_hd; } sp{
-                    k_arr[i], start_pos, tot_p, 1.0f / std::sqrt(32.0f * 128.0f)
-                };
-                bind_and_dispatch(pso_mla_idx_score_nax_,
-                                  {s_idx_q_.gpu_addr + (uint64_t)tok_offs[i] * 4096ull * 2ull,
-                                   c.pool_keys.gpu_addr,
-                                   s_idx_w_.gpu_addr + (uint64_t)tok_offs[i] * 32ull * 2ull,
-                                   s_idx_scores_.gpu_addr + (uint64_t)tok_offs[i] * sc_stride},
-                                  &sp, sizeof(sp), (tot_p + 63u) >> 6, k_arr[i], 1, 128);
-            }
-        }
-        mm_enc_barrier(ctx_);
-
-        if (any_sparse) {
-            uint64_t sc_stride = (uint64_t)(max_ctx_ / 4u + 2u) * sizeof(float);
+            struct SparseSlotJob {
+                uint32_t i;
+                uint32_t start_pos;
+                uint32_t tot_p;
+                uint32_t k_len;
+                uint32_t tok_off;
+                uint64_t sc_byte_off;
+            };
+            SparseSlotJob jobs[MAX_SLOTS];
+            uint32_t n_jobs = 0u;
             for (uint32_t i = 0; i < n_slots; ++i) {
                 uint32_t s = slots[i];
                 uint32_t start_pos = ((l >= 0) ? kv_[s].seq_len : kv_[s].mtp_pos) + pos_offset;
                 uint32_t tot_p = (start_pos + k_arr[i]) / Glm53Config::IDX_KPOOL;
                 if (tot_p <= Glm53Config::IDX_SELECT_P) continue;
-                struct { uint32_t B, start_pos, n_pools, select_pools; } tp{k_arr[i], start_pos, tot_p, Glm53Config::IDX_SELECT_P};
-                bind_and_dispatch(pso_mla_idx_topk_r8_,
-                                  {s_idx_scores_.gpu_addr + (uint64_t)tok_offs[i] * sc_stride,
-                                   s_idx_sel_.gpu_addr + (uint64_t)tok_offs[i] * Glm53Config::IDX_OUT_W * sizeof(int32_t)},
-                                  &tp, sizeof(tp), k_arr[i], 1, 1, 256);
+                jobs[n_jobs++] = {i, start_pos, tot_p, k_arr[i], tok_offs[i], 0ull};
             }
+            uint32_t j_cur = 0u;
+            bool first_wave = true;
+            while (j_cur < n_jobs) {
+                size_t used_floats = 0u;
+                uint32_t w_start = j_cur;
+                while (j_cur < n_jobs) {
+                    size_t need = (size_t)jobs[j_cur].k_len * (size_t)jobs[j_cur].tot_p;
+                    if (used_floats > 0u && used_floats + need > idx_scores_cap_floats_) break;
+                    jobs[j_cur].sc_byte_off = (uint64_t)used_floats * sizeof(float);
+                    used_floats += need;
+                    j_cur++;
+                    if (need > idx_scores_cap_floats_) break; // handle solo oversized job via sub-tiling below
+                }
+                if (j_cur == w_start + 1u &&
+                    (size_t)jobs[w_start].k_len * (size_t)jobs[w_start].tot_p > idx_scores_cap_floats_) {
+                    // Sub-tile single huge slot within idx_scores_cap_floats_
+                    const auto& jb = jobs[w_start];
+                    const auto& c = (l >= 0) ? kv_[slots[jb.i]].mla[l] : kv_[slots[jb.i]].mtp_mla;
+                    size_t msr = idx_scores_cap_floats_ / std::max<size_t>(jb.tot_p, 1u);
+                    uint32_t mbs = (msr >= 16u) ? (uint32_t)(msr & ~15ull) : (uint32_t)std::max<size_t>(1u, msr);
+                    for (uint32_t bo = 0u; bo < jb.k_len; bo += mbs) {
+                        uint32_t cb = std::min(mbs, jb.k_len - bo);
+                        uint32_t cs = jb.start_pos + bo;
+                        uint32_t cp = (cs + cb) / Glm53Config::IDX_KPOOL;
+                        if (cp > Glm53Config::IDX_SELECT_P) {
+                            struct { uint32_t B, start_pos, n_pools; float inv_sqrt_hd; } sp{
+                                cb, cs, cp, 1.0f / std::sqrt(32.0f * 128.0f)
+                            };
+                            bind_and_dispatch(pso_mla_idx_score_r4_,
+                                              {s_idx_q_.gpu_addr + (uint64_t)(jb.tok_off + bo) * 4096ull * 2ull,
+                                               c.pool_keys.gpu_addr,
+                                               s_idx_w_.gpu_addr + (uint64_t)(jb.tok_off + bo) * 32ull * 2ull,
+                                               s_idx_scores_.gpu_addr},
+                                              &sp, sizeof(sp), (cp + 31u) >> 5, (cb + 15u) >> 4, 1, 256);
+                        }
+                        mm_enc_barrier(ctx_);
+                        first_wave = false;
+                        struct { uint32_t B, start_pos, n_pools, select_pools; } tp{cb, cs, cp, Glm53Config::IDX_SELECT_P};
+                        bind_and_dispatch(pso_mla_idx_topk_r8_,
+                                          {s_idx_scores_.gpu_addr,
+                                           s_idx_sel_.gpu_addr + (uint64_t)(jb.tok_off + bo) * Glm53Config::IDX_OUT_W * sizeof(int32_t)},
+                                          &tp, sizeof(tp), cb, 1, 1, 256);
+                        mm_enc_barrier(ctx_);
+                    }
+                    continue;
+                }
+                for (uint32_t j = w_start; j < j_cur; ++j) {
+                    const auto& jb = jobs[j];
+                    const auto& c = (l >= 0) ? kv_[slots[jb.i]].mla[l] : kv_[slots[jb.i]].mtp_mla;
+                    struct { uint32_t B, start_pos, n_pools; float inv_sqrt_hd; } sp{
+                        jb.k_len, jb.start_pos, jb.tot_p, 1.0f / std::sqrt(32.0f * 128.0f)
+                    };
+                    uint64_t qa = s_idx_q_.gpu_addr + (uint64_t)jb.tok_off * 4096ull * 2ull;
+                    uint64_t wa = s_idx_w_.gpu_addr + (uint64_t)jb.tok_off * 32ull * 2ull;
+                    uint64_t sa = s_idx_scores_.gpu_addr + jb.sc_byte_off;
+                    if (jb.k_len >= 8u || (jb.k_len >= 2u && jb.tot_p > 8192u)) {
+                        bind_and_dispatch(pso_mla_idx_score_r4_, {qa, c.pool_keys.gpu_addr, wa, sa},
+                                          &sp, sizeof(sp), (jb.tot_p + 31u) >> 5, (jb.k_len + 15u) >> 4, 1, 256);
+                    } else {
+                        bind_and_dispatch(pso_mla_idx_score_nax_, {qa, c.pool_keys.gpu_addr, wa, sa},
+                                          &sp, sizeof(sp), (jb.tot_p + 63u) >> 6, jb.k_len, 1, 128);
+                    }
+                }
+                mm_enc_barrier(ctx_);
+                first_wave = false;
+                for (uint32_t j = w_start; j < j_cur; ++j) {
+                    const auto& jb = jobs[j];
+                    struct { uint32_t B, start_pos, n_pools, select_pools; } tp{jb.k_len, jb.start_pos, jb.tot_p, Glm53Config::IDX_SELECT_P};
+                    bind_and_dispatch(pso_mla_idx_topk_r8_,
+                                      {s_idx_scores_.gpu_addr + jb.sc_byte_off,
+                                       s_idx_sel_.gpu_addr + (uint64_t)jb.tok_off * Glm53Config::IDX_OUT_W * sizeof(int32_t)},
+                                      &tp, sizeof(tp), jb.k_len, 1, 1, 256);
+                }
+                mm_enc_barrier(ctx_);
+            }
+            if (first_wave) mm_enc_barrier(ctx_);
+        } else {
             mm_enc_barrier(ctx_);
         }
 

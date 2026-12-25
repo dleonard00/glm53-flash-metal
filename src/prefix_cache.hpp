@@ -50,6 +50,8 @@ public:
         }
     }
 
+    uint32_t max_ctx() const { return max_ctx_; }
+
     void destroy() {
         entries_.clear();
         if (arena_) { delete arena_; arena_ = nullptr; }
@@ -394,14 +396,20 @@ private:
     uint64_t clock_ = 0;
 
     PrefixSnapshot* alloc_gpu_slot() {
-        if (!arena_) {
-            // 512 MiB lazy slabs (each slot is ~390 MiB for max_ctx=20480 -> max 6 slots <= 2.4 GiB)
-            arena_ = new MetalArena(ctx_, 576ull << 20, 0, false, false);
-        }
-        auto snap = std::make_unique<PrefixSnapshot>();
         constexpr size_t KDA_CONV_B  = 3ull * 3ull * Glm53Config::KDA_DIM * 2ull;
         constexpr size_t KDA_STATE_B = (size_t)Glm53Config::KDA_HEADS * Glm53Config::KDA_HD * Glm53Config::KDA_HD * sizeof(float);
         uint32_t max_pools = (max_ctx_ / Glm53Config::IDX_KPOOL) + 2u;
+        if (!arena_) {
+            // Size lazy slab to 1 full prefix slot (rounded to 64 MiB): 576 MiB @ 32K, 1024 MiB @ 64K
+            size_t slot_b = 34ull * (KDA_CONV_B + KDA_STATE_B)
+                          + 12ull * ((size_t)max_ctx_ * Glm53Config::MLA_KV_LORA * 2ull
+                                   + (size_t)max_pools * Glm53Config::IDX_HD * 2ull)
+                          + (32ull << 20);
+            constexpr size_t GRAN = 64ull << 20;
+            size_t slab_b = (slot_b + GRAN - 1ull) & ~(GRAN - 1ull);
+            arena_ = new MetalArena(ctx_, slab_b, 0, false, false);
+        }
+        auto snap = std::make_unique<PrefixSnapshot>();
         for (int i = 0; i < 34; ++i) {
             snap->kda_conv[i]  = arena_->alloc(KDA_CONV_B);
             snap->kda_state[i] = arena_->alloc(KDA_STATE_B);

@@ -5,6 +5,7 @@ build/
 *.air
 *.o
 *.a
+*.baseline
 
 # Python / uv
 .venv/
@@ -14,6 +15,7 @@ __pycache__/
 
 # Runtime logs, PIDs, caches & local overrides
 logs/
+scratch/
 cache/
 *.pid
 *.log
